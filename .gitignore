@@ -12,3 +12,15 @@ target_nix/
 
 ### Python ###
 .mypy_cache/
+
+### direnv
+.direnv/
+
+### nix
+result/
+
+#### git-hooks.nix
+.pre-commit-config.yaml
+
+### misc
+.DS_Store
