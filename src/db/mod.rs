@@ -1,6 +1,7 @@
 mod dir;
 mod stream;
 
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -172,9 +173,16 @@ impl Database {
     }
 
     pub fn sort_by_score(&mut self, now: Epoch) {
+        self.sort_by_score_with(now, |_, score1, _, score2| score1.total_cmp(&score2));
+    }
+
+    pub(crate) fn sort_by_score_with<F>(&mut self, now: Epoch, mut compare: F)
+    where
+        F: FnMut(&Dir<'_>, Rank, &Dir<'_>, Rank) -> Ordering,
+    {
         self.with_dirs_mut(|dirs| {
             dirs.sort_unstable_by(|dir1: &Dir, dir2: &Dir| {
-                dir1.score(now).total_cmp(&dir2.score(now))
+                compare(dir1, dir1.score(now), dir2, dir2.score(now))
             })
         });
         self.with_dirty_mut(|dirty| *dirty = true);

@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::iter::Rev;
 use std::ops::Range;
 use std::path::Path;
@@ -5,7 +6,7 @@ use std::{fs, path};
 
 use glob::Pattern;
 
-use crate::db::{Database, Dir, Epoch};
+use crate::db::{Database, Dir, Epoch, Rank};
 use crate::util::{self, MONTH};
 
 pub struct Stream<'a> {
@@ -16,7 +17,9 @@ pub struct Stream<'a> {
 
 impl<'a> Stream<'a> {
     pub fn new(db: &'a mut Database, options: StreamOptions) -> Self {
-        db.sort_by_score(options.now);
+        db.sort_by_score_with(options.now, |dir1, score1, dir2, score2| {
+            options.compare_scores(&dir1.path, score1, &dir2.path, score2)
+        });
         let idxs = (0..db.dirs().len()).rev();
         Stream { db, idxs, options }
     }
@@ -78,9 +81,35 @@ impl<'a> Stream<'a> {
     }
 
     fn filter_by_keywords(&self, path: &str) -> bool {
-        let (keywords_last, keywords) = match self.options.keywords.split_last() {
+        self.options.match_keywords(path).is_match()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum KeywordMatch {
+    None,
+    Substring,
+    Exact,
+}
+
+impl KeywordMatch {
+    fn is_match(self) -> bool {
+        self != KeywordMatch::None
+    }
+}
+
+impl StreamOptions {
+    fn compare_scores(&self, path1: &str, score1: Rank, path2: &str, score2: Rank) -> Ordering {
+        let match1 = self.match_keywords(path1);
+        let match2 = self.match_keywords(path2);
+
+        match1.cmp(&match2).then_with(|| score1.total_cmp(&score2))
+    }
+
+    fn match_keywords(&self, path: &str) -> KeywordMatch {
+        let (keywords_last, keywords) = match self.keywords.split_last() {
             Some(split) => split,
-            None => return true,
+            None => return KeywordMatch::Substring,
         };
 
         let path = util::to_lowercase(path);
@@ -88,21 +117,34 @@ impl<'a> Stream<'a> {
         match path.rfind(keywords_last) {
             Some(idx) => {
                 if path[idx + keywords_last.len()..].contains(path::is_separator) {
-                    return false;
+                    return KeywordMatch::None;
                 }
+                let last_keyword_match = if Self::is_exact_component_match(path, idx, keywords_last)
+                {
+                    KeywordMatch::Exact
+                } else {
+                    KeywordMatch::Substring
+                };
                 path = &path[..idx];
+                for keyword in keywords.iter().rev() {
+                    match path.rfind(keyword) {
+                        Some(idx) => path = &path[..idx],
+                        None => return KeywordMatch::None,
+                    }
+                }
+                last_keyword_match
             }
-            None => return false,
+            None => KeywordMatch::None,
         }
+    }
 
-        for keyword in keywords.iter().rev() {
-            match path.rfind(keyword) {
-                Some(idx) => path = &path[..idx],
-                None => return false,
+    fn is_exact_component_match(path: &str, idx: usize, keyword: &str) -> bool {
+        !keyword.contains(path::is_separator)
+            && idx + keyword.len() == path.len()
+            && match path[..idx].chars().next_back() {
+                Some(ch) => path::is_separator(ch),
+                None => true,
             }
-        }
-
-        true
     }
 }
 
@@ -207,5 +249,60 @@ mod tests {
         let options = StreamOptions::new(0).with_keywords(keywords.iter());
         let stream = Stream::new(db, options);
         assert_eq!(is_match, stream.filter_by_keywords(path));
+    }
+
+    #[test]
+    fn exact_last_component_match_wins_over_higher_scored_substring() {
+        let now = 1;
+        let db = &mut Database::new(PathBuf::new(), Vec::new(), |_| Vec::new(), false);
+        db.add_unchecked("/dev/xpkgs", 1.0, now);
+        db.add_unchecked("/dev/nixpkgs", 1000.0, now);
+
+        let options = StreamOptions::new(now).with_keywords(["xpkgs"]);
+        let mut stream = Stream::new(db, options);
+
+        assert_eq!(stream.next().unwrap().path, "/dev/xpkgs");
+    }
+
+    #[rstest]
+    #[case("/dev/xpkgs", 0.5)]
+    #[case("/dev/other/xpkgs", 20.0)]
+    fn frecency_breaks_ties_within_exact_last_component_matches(
+        #[case] expected: &str,
+        #[case] second_rank: Rank,
+    ) {
+        let now = 1;
+        let db = &mut Database::new(PathBuf::new(), Vec::new(), |_| Vec::new(), false);
+        db.add_unchecked("/dev/xpkgs", 1.0, now);
+        db.add_unchecked("/dev/other/xpkgs", second_rank, now);
+
+        let options = StreamOptions::new(now).with_keywords(["xpkgs"]);
+        let mut stream = Stream::new(db, options);
+
+        assert_eq!(stream.next().unwrap().path, expected);
+    }
+
+    #[test]
+    fn exact_last_component_match_applies_after_prior_keywords_match() {
+        let now = 1;
+        let db = &mut Database::new(PathBuf::new(), Vec::new(), |_| Vec::new(), false);
+        db.add_unchecked("/dev/work/xpkgs", 1.0, now);
+        db.add_unchecked("/dev/work/nixpkgs", 1000.0, now);
+
+        let options = StreamOptions::new(now).with_keywords(["work", "xpkgs"]);
+        let mut stream = Stream::new(db, options);
+
+        assert_eq!(stream.next().unwrap().path, "/dev/work/xpkgs");
+    }
+
+    #[test]
+    fn exact_last_component_match_does_not_change_filtering() {
+        let db = &mut Database::new(PathBuf::new(), Vec::new(), |_| Vec::new(), false);
+        let options = StreamOptions::new(0).with_keywords(["xpkgs"]);
+        let stream = Stream::new(db, options);
+
+        assert!(stream.filter_by_keywords("/dev/xpkgs"));
+        assert!(stream.filter_by_keywords("/dev/nixpkgs"));
+        assert!(!stream.filter_by_keywords("/dev/xpkgs/module"));
     }
 }

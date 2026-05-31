@@ -126,6 +126,10 @@ l l.
     Within the last week|score / 2
     Otherwise|score / 4
 .TE
+.sp
+For keyword queries, a path whose final component exactly matches the last
+keyword is ranked above final-component substring matches. Frecency decides
+between matches in the same class.
 .SH REPORTING BUGS
 For any issues, feature requests, or questions, please visit:
 .sp
